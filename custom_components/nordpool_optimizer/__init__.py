@@ -42,6 +42,7 @@ from .const import (
     CONF_TAX_PERCENTAGE,
     CONF_TIME_WINDOW,
     CONF_TIME_WINDOW_ENABLED,
+    DAILY_SLOT_MARGIN_HOURS,
     DEFAULT_NETWORK_FEE,
     DEFAULT_PROVIDER_FEE,
     DEFAULT_TAX_PERCENTAGE,
@@ -659,60 +660,96 @@ class NordpoolOptimizer:
             return self._calculate_daily_separate(now)
 
     def _calculate_daily_consecutive(self, now: dt.datetime) -> list[OptimalPeriod]:
-        """Find cheapest consecutive slots across full price range with min spacing.
+        """One cheapest n-hour slot per calendar day, planned only when that day exists.
 
-        Searches the entire available price window (up to 48h) instead of per
-        calendar day, so slots can cross midnight (e.g. 22:00-02:00).  A minimum
-        gap between slots prevents back-to-back runs.
+        - At most one slot whose start falls on calendar day D.
+        - Window may cross midnight into D+1 (owned by D).
+        - Tomorrow is planned only once its full price series is available.
+        - A small margin after the previous run's end avoids near back-to-back starts.
         """
-        periods = []
+        periods: list[OptimalPeriod] = []
+        margin = dt.timedelta(hours=DAILY_SLOT_MARGIN_HOURS)
         duration_td = dt.timedelta(hours=self.duration)
-        min_gap = dt.timedelta(hours=max(0, 24 - self.duration - 7))
 
         step = self._prices_entity.price_interval
         interval_minutes = max(1, int(step.total_seconds() / 60))
         rounded_minutes = (now.minute // interval_minutes) * interval_minutes
         earliest = now.replace(minute=rounded_minutes, second=0, microsecond=0)
-        # Cap at actual data availability to avoid phantom slots at the edge
-        data_end = self._prices_entity.data_end
-        search_end = min(now + dt.timedelta(hours=48), data_end) if data_end else now + dt.timedelta(hours=48)
 
-        _LOGGER.info(
-            "[%s] daily_consecutive: duration=%sh, gap=%sh, interval=%dmin, "
-            "entries_per_hour=%d, data_end=%s, search_end=%s, price_count=%d",
-            self.device_name, self.duration, min_gap.total_seconds() / 3600,
-            interval_minutes, self._prices_entity.entries_per_hour,
-            data_end.strftime('%Y-%m-%d %H:%M') if data_end else 'None',
-            search_end.strftime('%Y-%m-%d %H:%M'),
-            len(self._prices_entity._all_prices),
-        )
-
-        # Respect spacing from completed and active slots to prevent
-        # back-to-back runs (active periods are preserved by update()).
         if self._persistent_periods:
             last_end = max(p.end_time for p in self._persistent_periods)
-            spacing_boundary = last_end + min_gap
+            spacing_boundary = last_end + margin
             if spacing_boundary > earliest:
                 earliest = spacing_boundary
                 _LOGGER.info(
-                    "[%s] Spacing from last active/completed slot pushes earliest to %s",
-                    self.device_name, earliest.strftime('%Y-%m-%d %H:%M'))
+                    "[%s] Margin from last active/completed slot pushes earliest to %s",
+                    self.device_name, earliest.strftime('%Y-%m-%d %H:%M'),
+                )
 
-        while earliest + duration_td <= search_end:
-            period = self._find_consecutive_daily_period(earliest, search_end)
+        _LOGGER.info(
+            "[%s] daily_consecutive: duration=%sh, margin=%sh, interval=%dmin, "
+            "entries_per_hour=%d, earliest=%s, price_count=%d",
+            self.device_name, self.duration, DAILY_SLOT_MARGIN_HOURS,
+            interval_minutes, self._prices_entity.entries_per_hour,
+            earliest.strftime('%Y-%m-%d %H:%M'),
+            len(self._prices_entity._all_prices),
+        )
+
+        for day_offset in (0, 1):
+            day_start = (now + dt.timedelta(days=day_offset)).replace(
+                hour=0, minute=0, second=0, microsecond=0,
+            )
+            day_end = day_start + dt.timedelta(days=1)
+
+            if self._day_already_has_slot(day_start):
+                _LOGGER.info(
+                    "[%s] Skipping %s — already have active/completed slot that day",
+                    self.device_name, day_start.strftime('%Y-%m-%d'),
+                )
+                continue
+
+            if not self._prices_entity.is_day_complete(day_start):
+                _LOGGER.info(
+                    "[%s] Skipping %s — full day prices not available yet",
+                    self.device_name, day_start.strftime('%Y-%m-%d'),
+                )
+                continue
+
+            search_start = max(day_start, earliest)
+            if search_start >= day_end:
+                _LOGGER.info(
+                    "[%s] Skipping %s — earliest %s is past end of day",
+                    self.device_name, day_start.strftime('%Y-%m-%d'),
+                    search_start.strftime('%Y-%m-%d %H:%M'),
+                )
+                continue
+
+            # Starts must lie on day D; end may cross into D+1.
+            period = self._find_consecutive_daily_period(search_start, day_end)
             if not period:
-                break
+                continue
+
             _LOGGER.info(
-                "[%s] Selected slot: %s - %s, avg price: %.4f",
-                self.device_name,
+                "[%s] Selected slot for %s: %s - %s, avg price: %.4f",
+                self.device_name, day_start.strftime('%Y-%m-%d'),
                 period.start_time.strftime('%Y-%m-%d %H:%M'),
                 period.end_time.strftime('%Y-%m-%d %H:%M'),
                 period.average_price,
             )
             periods.append(period)
-            earliest = period.end_time + min_gap
+            earliest = max(earliest, period.end_time + margin)
 
         return periods
+
+    def _day_already_has_slot(self, day_start: dt.datetime) -> bool:
+        """True if an active/completed slot already starts on this calendar day."""
+        day_end = day_start + dt.timedelta(days=1)
+        for period in self._persistent_periods:
+            if period.status not in ("active", "completed"):
+                continue
+            if day_start <= period.start_time < day_end:
+                return True
+        return False
 
     def _calculate_daily_separate(self, now: dt.datetime) -> list[OptimalPeriod]:
         """Calculate separate daily periods (per calendar day)."""
@@ -721,36 +758,43 @@ class NordpoolOptimizer:
             day_start = (now + dt.timedelta(days=day_offset)).replace(
                 hour=0, minute=0, second=0, microsecond=0)
             day_end = day_start + dt.timedelta(days=1)
+            if not self._prices_entity.is_day_complete(day_start):
+                continue
             result = self._find_separate_daily_periods(day_start, day_end)
             if result:
                 periods.extend(result)
         return periods
 
-    def _find_consecutive_daily_period(self, day_start: dt.datetime, day_end: dt.datetime) -> OptimalPeriod | None:
-        """Find the cheapest consecutive period matching price data resolution."""
+    def _find_consecutive_daily_period(
+        self, search_start: dt.datetime, day_end: dt.datetime
+    ) -> OptimalPeriod | None:
+        """Find the cheapest consecutive n-hour window starting in [search_start, day_end).
+
+        The window may extend past day_end (cross midnight). Incomplete price
+        coverage for a candidate simply disqualifies that start.
+        """
         best_period = None
         best_price = float('inf')
-        candidates = []  # collect top candidates for logging
+        candidates = []
 
         step = self._prices_entity.price_interval
         expected_count = self.duration * self._prices_entity.entries_per_hour
+        duration_timedelta = dt.timedelta(hours=self.duration)
 
         # Align start to price interval boundary
-        interval_seconds = int(step.total_seconds())
-        start_ts = int(day_start.timestamp())
+        interval_seconds = max(1, int(step.total_seconds()))
+        start_ts = int(search_start.timestamp())
         remainder = start_ts % interval_seconds
         if remainder:
-            current_slot = day_start + dt.timedelta(seconds=interval_seconds - remainder)
+            current_slot = search_start + dt.timedelta(seconds=interval_seconds - remainder)
         else:
-            current_slot = day_start
+            current_slot = search_start
 
-        duration_timedelta = dt.timedelta(hours=self.duration)
         evaluated = 0
         skipped_count = 0
         skipped_window = 0
 
-        while current_slot + duration_timedelta <= day_end:
-            # Check if this slot is within time window (if enabled)
+        while current_slot < day_end:
             if self.time_window_enabled and not self._is_in_time_window(current_slot):
                 current_slot += step
                 skipped_window += 1
@@ -778,13 +822,13 @@ class NordpoolOptimizer:
 
             current_slot += step
 
-        # Log top 5 cheapest candidates
         candidates.sort(key=lambda c: c[2])
         top = candidates[:5]
         _LOGGER.info(
-            "[%s] Search %s→%s: evaluated=%d, valid=%d, skipped_count=%d, skipped_window=%d, expected_count=%d",
+            "[%s] Search starts %s→%s (may cross midnight): evaluated=%d, valid=%d, "
+            "skipped_count=%d, skipped_window=%d, expected_count=%d",
             self.device_name,
-            day_start.strftime('%m-%d %H:%M'), day_end.strftime('%m-%d %H:%M'),
+            search_start.strftime('%m-%d %H:%M'), day_end.strftime('%m-%d %H:%M'),
             evaluated, len(candidates), skipped_count, skipped_window, expected_count,
         )
         for i, (s, e, avg, cnt) in enumerate(top):
@@ -1222,6 +1266,39 @@ class PricesEntity:
         if prices:
             return prices[-1]["start"] + self.price_interval
         return None
+
+    def is_day_complete(self, day_start: dt.datetime) -> bool:
+        """Return True when a full calendar day's price series is available.
+
+        For Nordpool: today is complete when raw_today is present; tomorrow only
+        when tomorrow_valid is set (and raw_tomorrow present). For ENTSO-e /
+        generic lists, require enough points covering that local calendar day.
+        """
+        if self._np is None:
+            return False
+
+        day_date = day_start.date()
+        now = dt_util.now()
+        today_date = now.date()
+
+        if self._np.attributes.get("raw_today") is not None:
+            if day_date == today_date:
+                return len(self._np.attributes.get("raw_today") or []) > 0
+            if day_date == today_date + dt.timedelta(days=1):
+                return bool(self._np.attributes.get("tomorrow_valid")) and bool(
+                    self._np.attributes.get("raw_tomorrow")
+                )
+            return False
+
+        # ENTSO-e / generic: require ~full day of points for that date
+        expected = 24 * self.entries_per_hour
+        # Allow slightly short series (DST / missing edge) but not half a day
+        min_required = max(1, expected - self.entries_per_hour)
+        count = sum(
+            1 for p in self._all_prices
+            if p["start"].astimezone(day_start.tzinfo).date() == day_date
+        )
+        return count >= min_required
 
     @property
     def _all_prices(self):

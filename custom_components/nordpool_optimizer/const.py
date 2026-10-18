@@ -67,6 +67,10 @@ DEFAULT_TAX_PERCENTAGE = 0.0
 DEFAULT_PROVIDER_FEE = 0.0
 DEFAULT_NETWORK_FEE = 0.0
 
+# Daily consecutive: at most one slot per calendar day. Extra hard floor between
+# the end of one run and the start of the next (guards near-touch overnight cases).
+DAILY_SLOT_MARGIN_HOURS = 4
+
 # File reader for testing
 NAME_FILE_READER = "file_reader"
 PATH_FILE_READER = "config/config_entry-nordpool_optimizer.json"
