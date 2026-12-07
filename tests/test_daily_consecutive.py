@@ -10,6 +10,7 @@ from custom_components.nordpool_optimizer import NordpoolOptimizer, OptimalPerio
 from custom_components.nordpool_optimizer.const import (
     CONF_MODE_DAILY,
     CONF_SLOT_TYPE_CONSECUTIVE,
+    DAILY_SLOT_HORIZON_AFTER_RUN_HOURS,
     DAILY_SLOT_MARGIN_HOURS,
 )
 
@@ -81,11 +82,9 @@ def _make_optimizer(prices_entity, duration=7):
     return opt
 
 
-def test_one_slot_per_day_picks_cheapest_and_may_cross_midnight():
+def test_two_cheapest_include_overnight_basin_and_keep_a_gap():
     # Sat expensive day, cheap overnight into Sunday morning
-    # pattern: 24 hourly levels starting Sat 00:00
     hourly = [1.5] * 19 + [0.2, 0.2, 0.2, 0.2, 0.2]  # 19:00–24:00 cheap
-    # Sunday continues cheap until 05:00 then expensive
     sunday = [0.2] * 5 + [1.8] * 19
     prices = _build_prices(_ts(2026, 10, 17, 0, 0), 48, hourly + sunday)
 
@@ -99,16 +98,12 @@ def test_one_slot_per_day_picks_cheapest_and_may_cross_midnight():
     periods = opt._calculate_daily_consecutive(now)
 
     assert len(periods) == 2
-    # Saturday's slot should sit in the overnight cheap basin (cross midnight)
-    sat = periods[0]
-    assert sat.start_time.date() == dt.date(2026, 10, 17)
-    assert sat.end_time > _ts(2026, 10, 18, 0, 0)
-    assert sat.average_price < 0.5
-
-    # Sunday still gets its own slot (one per day), after margin from Saturday end
-    sun = periods[1]
-    assert sun.start_time.date() == dt.date(2026, 10, 18)
-    assert sun.start_time >= sat.end_time + dt.timedelta(hours=DAILY_SLOT_MARGIN_HOURS)
+    cheap, other = sorted(periods, key=lambda p: p.average_price)
+    assert cheap.average_price < 0.5
+    assert cheap.end_time > _ts(2026, 10, 18, 0, 0)
+    assert other.start_time >= cheap.end_time + dt.timedelta(hours=DAILY_SLOT_MARGIN_HOURS) or (
+        cheap.start_time >= other.end_time + dt.timedelta(hours=DAILY_SLOT_MARGIN_HOURS)
+    )
 
 
 def test_skips_tomorrow_until_prices_complete():
@@ -125,7 +120,10 @@ def test_skips_tomorrow_until_prices_complete():
 
 
 def test_does_not_plan_second_slot_same_day_after_overnight():
-    """Regression: no forced afternoon slot via fixed min_gap on the same day."""
+    """After an overnight run, the next block is the cheapest remaining window.
+
+    It must not be pinned to afternoon by a fixed gap from the run that just ended.
+    """
     # Cheap night Sat→Sun, expensive Sunday daytime, cheaper Sunday late evening
     sat = [1.2] * 19 + [0.3, 0.25, 0.2, 0.2, 0.2]
     sun = [0.35, 0.4, 0.45, 0.5, 0.55, 0.7, 1.0, 1.1, 0.9, 0.9, 1.0, 1.0,
@@ -155,12 +153,69 @@ def test_does_not_plan_second_slot_same_day_after_overnight():
     periods = opt._calculate_daily_consecutive(now)
 
     assert len(periods) == 1
-    assert periods[0].start_time.date() == dt.date(2026, 10, 18)
-    # Old bug forced 02:45+10h = 12:45. New logic must not pick that afternoon peak.
+    # Old bug forced 02:45+10h = 12:45. The next block must not sit on that peak.
     assert periods[0].start_time.hour != 12
-    # Should prefer evening over midday peak (old forced 12:45 window)
+    assert periods[0].start_time >= overnight.end_time + dt.timedelta(hours=DAILY_SLOT_MARGIN_HOURS)
     grp = entity.get_prices_group(_ts(2026, 10, 18, 12, 45), _ts(2026, 10, 18, 19, 45))
     assert periods[0].average_price < grp.average
+    assert periods[0].start_time < now + dt.timedelta(hours=DAILY_SLOT_HORIZON_AFTER_RUN_HOURS)
+
+
+def test_cheap_night_is_chosen_instead_of_the_shoulders():
+    """A cheap block just after midnight must be taken, not bracketed.
+
+    Old rule gave Monday the latest start still on Monday (ending just before
+    the dip) and then pushed Tuesday 4h later, past the dip.
+    """
+    monday = [1.0] * 24
+    # 00–02 moderate, 02–05 the dip, 05–09 the ramp, then expensive
+    tuesday = [0.6, 0.6, 0.1, 0.1, 0.1, 0.7, 0.7, 0.9, 0.9] + [1.2] * 15
+    prices = _build_prices(_ts(2026, 12, 7, 0, 0), 48, monday + tuesday)
+    entity = FakePricesEntity(
+        prices,
+        complete_days={dt.date(2026, 12, 7), dt.date(2026, 12, 8)},
+    )
+    opt = _make_optimizer(entity, duration=3)
+    now = _ts(2026, 12, 7, 21, 0)
+
+    periods = opt._calculate_daily_consecutive(now)
+
+    assert len(periods) == 2
+    cheap = min(periods, key=lambda p: p.average_price)
+    assert cheap.start_time == _ts(2026, 12, 8, 2, 0)
+    assert cheap.end_time == _ts(2026, 12, 8, 5, 0)
+    other = next(p for p in periods if p is not cheap)
+    assert other.start_time >= cheap.end_time + dt.timedelta(hours=DAILY_SLOT_MARGIN_HOURS)
+    assert other.average_price > cheap.average_price
+
+
+def test_after_today_has_run_only_the_cheap_slot_is_added():
+    """A finished morning run leaves one slot, placed on the real dip."""
+    monday = [1.0] * 24
+    tuesday = [0.6, 0.6, 0.1, 0.1, 0.1, 0.7, 0.7, 0.9, 0.9] + [1.2] * 15
+    prices = _build_prices(_ts(2026, 12, 7, 0, 0), 48, monday + tuesday)
+    entity = FakePricesEntity(
+        prices,
+        complete_days={dt.date(2026, 12, 7), dt.date(2026, 12, 8)},
+    )
+    opt = _make_optimizer(entity, duration=3)
+
+    from custom_components.nordpool_optimizer import PersistentOptimalPeriod
+
+    opt._persistent_periods = [PersistentOptimalPeriod(
+        start_time=_ts(2026, 12, 7, 8, 0),
+        end_time=_ts(2026, 12, 7, 11, 0),
+        average_price=1.0,
+        status="completed",
+        calculation_time=_ts(2026, 12, 7, 7, 0),
+        device_id="3h",
+    )]
+
+    periods = opt._calculate_daily_consecutive(_ts(2026, 12, 7, 13, 0))
+
+    assert len(periods) == 1
+    assert periods[0].start_time == _ts(2026, 12, 8, 2, 0)
+    assert periods[0].end_time == _ts(2026, 12, 8, 5, 0)
 
 
 def test_is_day_complete_nordpool_flags(monkeypatch):

@@ -67,9 +67,15 @@ DEFAULT_TAX_PERCENTAGE = 0.0
 DEFAULT_PROVIDER_FEE = 0.0
 DEFAULT_NETWORK_FEE = 0.0
 
-# Daily consecutive: at most one slot per calendar day. Extra hard floor between
-# the end of one run and the start of the next (guards near-touch overnight cases).
+# Daily consecutive: cheapest blocks in the forward window, not one per calendar day.
+# Minimum gap between the end of one block and the start of the next.
 DAILY_SLOT_MARGIN_HOURS = 4
+# Nothing has run today and tomorrow's prices are in.
+DAILY_SLOT_COUNT = 2
+DAILY_SLOT_HORIZON_HOURS = 48
+# A block has already run today: schedule one more, on a shorter horizon.
+DAILY_SLOT_COUNT_AFTER_RUN = 1
+DAILY_SLOT_HORIZON_AFTER_RUN_HOURS = 36
 
 # File reader for testing
 NAME_FILE_READER = "file_reader"
